@@ -4,6 +4,9 @@ Review comments are stored per Git repository and rendered inline in
 Diffview+. Draft threads belong to the current worktree. Committed threads are
 looked up by commit SHA.
 
+Comments render inline code, emphasis, and fenced code blocks. Other Markdown
+stays as text.
+
 Requirements: Neovim 0.12+, Git, POSIX `sh`, `sqlite3` with JSON support, and
 diffview-plus.nvim.
 

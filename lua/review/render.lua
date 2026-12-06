@@ -21,16 +21,24 @@ function M.comment_highlights()
   end
 
   local visual = api.nvim_get_hl(0, { name = "Visual", link = false })
+  local string = api.nvim_get_hl(0, { name = "String", link = false })
 
   background = background or (vim.o.background == "light" and 0xe7ebf0 or 0x303844)
 
   local active_fg = visual.fg or normal.fg
   local active_bg = visual.bg or background
+  local code_fg = string.fg or title.fg or normal.fg
 
   api.nvim_set_hl(0, "NminReviewComment", { fg = normal.fg, bg = background })
   api.nvim_set_hl(0, "NminReviewAuthor", { fg = title.fg or normal.fg, bg = background, bold = true })
   api.nvim_set_hl(0, "NminReviewActive", { fg = active_fg, bg = active_bg })
   api.nvim_set_hl(0, "NminReviewActiveAuthor", { fg = active_fg, bg = active_bg, bold = true })
+  api.nvim_set_hl(0, "NminReviewCode", { fg = code_fg, bg = background })
+  api.nvim_set_hl(0, "NminReviewStrong", { fg = normal.fg, bg = background, bold = true })
+  api.nvim_set_hl(0, "NminReviewEmphasis", { fg = normal.fg, bg = background, italic = true })
+  api.nvim_set_hl(0, "NminReviewActiveCode", { fg = code_fg, bg = active_bg })
+  api.nvim_set_hl(0, "NminReviewActiveStrong", { fg = active_fg, bg = active_bg, bold = true })
+  api.nvim_set_hl(0, "NminReviewActiveEmphasis", { fg = active_fg, bg = active_bg, italic = true })
 end
 
 function M.message_tree(thread)
@@ -65,14 +73,167 @@ function M.message_order(thread)
   return result
 end
 
+-- Find the closing backtick run for an inline code span.
+local function code_close(text, start, ticks)
+  local search = start + #ticks
+
+  while search <= #text do
+    local close = text:find("`+", search)
+
+    if not close then
+      return
+    end
+
+    local run = text:match("^`+", close)
+
+    if #run == #ticks then
+      return close
+    end
+
+    search = close + #run
+  end
+end
+
+-- Find the closing marker for strong or emphasized text.
+local function emphasis_close(text, start, char, strong)
+  local token = strong and (char .. char) or char
+  local open = start + #token
+
+  if text:sub(open, open):match("%s") then
+    return
+  end
+
+  if char == "_" and text:sub(start - 1, start - 1):match("%w") then
+    return
+  end
+
+  local search = open
+
+  while search <= #text do
+    local close = text:find(token, search, true)
+
+    if not close then
+      return
+    end
+
+    local before = text:sub(close - 1, close - 1)
+    local after = text:sub(close + #token, close + #token)
+
+    if close > open and not before:match("%s")
+      and (strong or (before ~= char and after ~= char))
+      and (char ~= "_" or not after:match("%w")) then
+      return close, open, #token
+    end
+
+    search = close + 1
+  end
+end
+
+-- Split one line of comment text into styled chunks.
+local function inline_chunks(text, body_highlight, code_highlight, strong_highlight, emphasis_highlight)
+  local chunks = {}
+  local plain_start = 1
+  local index = 1
+
+  local function flush(stop)
+    if stop >= plain_start then
+      chunks[#chunks + 1] = { text:sub(plain_start, stop), body_highlight }
+    end
+  end
+
+  while index <= #text do
+    local char = text:sub(index, index)
+
+    if char == "`" then
+      local ticks = text:match("^`+", index)
+      local close = code_close(text, index, ticks)
+
+      if close then
+        flush(index - 1)
+        chunks[#chunks + 1] = { text:sub(index + #ticks, close - 1), code_highlight }
+        index = close + #ticks
+        plain_start = index
+      else
+        index = index + #ticks
+      end
+    elseif char == "*" or char == "_" then
+      local strong = text:sub(index + 1, index + 1) == char
+      local close, open, size = emphasis_close(text, index, char, strong)
+
+      if close then
+        flush(index - 1)
+        chunks[#chunks + 1] = { text:sub(open, close - 1), strong and strong_highlight or emphasis_highlight }
+        index = close + size
+        plain_start = index
+      else
+        index = index + 1
+      end
+    else
+      index = index + 1
+    end
+  end
+
+  flush(#text)
+  return chunks
+end
+
+-- Render a message body with inline styles and fenced code blocks.
+local function body_lines(body, lead, body_highlight, code_highlight, strong_highlight, emphasis_highlight)
+  local lines = {}
+  local fence_char
+  local fence_size
+
+  for _, source in ipairs(vim.split(body:gsub("\n$", ""), "\n", { plain = true })) do
+    local trimmed = source:match("^%s*(.-)%s*$")
+    local run = trimmed:match("^([`~]+)")
+
+    if fence_char then
+      if run and run:sub(1, 1) == fence_char and #run >= fence_size and trimmed == run then
+        fence_char = nil
+      else
+        lines[#lines + 1] = {
+          { lead, body_highlight },
+          { source, code_highlight },
+        }
+      end
+    elseif run and #run >= 3
+      and (trimmed:sub(#run + 1) == "" or trimmed:sub(#run + 1):match("^[%w_+.-]+$")) then
+      fence_char, fence_size = run:sub(1, 1), #run
+    else
+      local chunks = { { lead, body_highlight } }
+
+      vim.list_extend(chunks,
+        inline_chunks(source, body_highlight, code_highlight, strong_highlight, emphasis_highlight))
+      lines[#lines + 1] = chunks
+    end
+  end
+
+  return lines
+end
+
 -- Build the virtual lines for a thread and its reply tree.
 function M.comment_lines(thread, width, active_message, outdated, folded)
   local root, children = M.message_tree(thread)
   local lines = {}
-  local function line(text, highlight)
-    local padding = math.max(0, width - vim.fn.strdisplaywidth(text))
 
-    lines[#lines + 1] = { { text .. string.rep(" ", padding), highlight } }
+  local function push(chunks, highlight)
+    local used = 0
+
+    for _, chunk in ipairs(chunks) do
+      used = used + vim.fn.strdisplaywidth(chunk[1])
+    end
+
+    local padding = math.max(0, width - used)
+
+    if padding > 0 then
+      chunks[#chunks + 1] = { string.rep(" ", padding), highlight }
+    end
+
+    lines[#lines + 1] = chunks
+  end
+
+  local function line(text, highlight)
+    push({ { text, highlight } }, highlight)
   end
 
   local status = (thread.resolved and " [resolved]" or "") .. (outdated and " [outdated]" or "")
@@ -90,11 +251,16 @@ function M.comment_lines(thread, width, active_message, outdated, folded)
     local author = selected and "▶ " or "  "
     local author_highlight = selected and "NminReviewActiveAuthor" or "NminReviewAuthor"
     local body_highlight = selected and "NminReviewActive" or "NminReviewComment"
+    local code_highlight = selected and "NminReviewActiveCode" or "NminReviewCode"
+    local strong_highlight = selected and "NminReviewActiveStrong" or "NminReviewStrong"
+    local emphasis_highlight = selected and "NminReviewActiveEmphasis" or "NminReviewEmphasis"
+    local lead = "  " .. prefix .. continuation
 
     line(author .. prefix .. branch .. message.author, author_highlight)
 
-    for _, text in ipairs(vim.split(message.body:gsub("\n$", ""), "\n", { plain = true })) do
-      line("  " .. prefix .. continuation .. text, body_highlight)
+    for _, chunks in ipairs(body_lines(message.body, lead, body_highlight, code_highlight,
+      strong_highlight, emphasis_highlight)) do
+      push(chunks, body_highlight)
     end
 
     line("", body_highlight)

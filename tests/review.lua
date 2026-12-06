@@ -107,15 +107,35 @@ local function save_message(command, body)
   end, "comment was not saved")
 end
 
+local function virt_line_text(line)
+  local parts = {}
+
+  for _, chunk in ipairs(line) do
+    parts[#parts + 1] = chunk[1]
+  end
+
+  return table.concat(parts)
+end
+
+local function virt_line_width(line)
+  local width = 0
+
+  for _, chunk in ipairs(line) do
+    width = width + vim.fn.strdisplaywidth(chunk[1])
+  end
+
+  return width
+end
+
 local function expect_comment(body)
   wait_for(function()
     local extmarks = api.nvim_buf_get_extmarks(0, marks, 0, -1, { details = true })
 
     for _, mark in ipairs(extmarks) do
       for _, line in ipairs(mark[4].virt_lines) do
-        if vim.trim(line[1][1]) == body then
+        if vim.trim(virt_line_text(line)) == body then
           assert(line[1][2] == "NminReviewComment" or line[1][2] == "NminReviewActive")
-          assert(vim.fn.strdisplaywidth(line[1][1]) >= api.nvim_win_get_width(0),
+          assert(virt_line_width(line) >= api.nvim_win_get_width(0),
             "comment background should reach the right edge")
           return true
         end
@@ -159,13 +179,56 @@ end
 local function buffer_has_comment(buf, body)
   for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, marks, 0, -1, { details = true })) do
     for _, line in ipairs(mark[4].virt_lines or {}) do
-      if vim.trim(line[1][1]) == body then
+      if vim.trim(virt_line_text(line)) == body then
         return true
       end
     end
   end
 
   return false
+end
+
+local function test_markdown_comment()
+  local render = require("review.render")
+  local thread = {
+    id = 42,
+    resolved = false,
+    messages = {
+      {
+        id = 1,
+        author = "Reviewer",
+        body = "Use `foo` and **bar** and *baz*.\n\n```lua\nprint('x')\n```",
+      },
+    },
+  }
+
+  local lines = render.comment_lines(thread, 120, nil, false, false)
+  local text = {}
+  local highlights = {}
+  local code_line
+
+  for _, line in ipairs(lines) do
+    local rendered = virt_line_text(line)
+
+    text[#text + 1] = rendered
+
+    for _, chunk in ipairs(line) do
+      highlights[chunk[2]] = true
+    end
+
+    if rendered:find("print", 1, true) then
+      code_line = line
+    end
+  end
+
+  local rendered = table.concat(text, "\n")
+
+  assert(rendered:find("Use foo and bar and baz.", 1, true), "inline markdown should render")
+  assert(highlights.NminReviewCode and highlights.NminReviewStrong and highlights.NminReviewEmphasis,
+    "inline markdown should keep its styles")
+  assert(rendered:find("print('x')", 1, true), "fenced code should render")
+  assert(not rendered:find("```", 1, true), "fence markers should be hidden")
+  assert(code_line and code_line[2][2] == "NminReviewCode", "fenced code should use the code highlight")
 end
 
 local function test_working_review()
@@ -436,8 +499,9 @@ local normal = api.nvim_get_hl(0, { name = "Normal" })
 local comment = api.nvim_get_hl(0, { name = "NminReviewComment" })
 assert(comment.bg and comment.bg ~= normal.bg, "review comments should have a distinct background")
 
+test_markdown_comment()
 test_working_review()
 test_outdated_comment()
 test_commit_review()
 
-print("Diffview+ review, quickfix navigation, and comment backgrounds passed")
+print("Diffview+ review, quickfix navigation, comment backgrounds, and markdown passed")

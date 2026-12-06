@@ -5,6 +5,8 @@ Diffview+ and are stored in SQLite next to the repository.
 
 ![Inline review comments in Diffview+](assets/review.png)
 
+Comments support inline code, emphasis, and fenced code blocks.
+
 
 
 
