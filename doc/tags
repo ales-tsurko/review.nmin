@@ -1,0 +1,16 @@
+:ReviewComment	review.txt	/*:ReviewComment*
+:ReviewDelete	review.txt	/*:ReviewDelete*
+:ReviewEdit	review.txt	/*:ReviewEdit*
+:ReviewNextUnresolved	review.txt	/*:ReviewNextUnresolved*
+:ReviewPreviousUnresolved	review.txt	/*:ReviewPreviousUnresolved*
+:ReviewRefresh	review.txt	/*:ReviewRefresh*
+:ReviewReply	review.txt	/*:ReviewReply*
+:ReviewThreads	review.txt	/*:ReviewThreads*
+:ReviewToggle	review.txt	/*:ReviewToggle*
+:ReviewToggleFold	review.txt	/*:ReviewToggleFold*
+:ReviewToggleResolve	review.txt	/*:ReviewToggleResolve*
+review.nmin	review.txt	/*review.nmin*
+review.nmin-cli	review.txt	/*review.nmin-cli*
+review.nmin-commands	review.txt	/*review.nmin-commands*
+review.nmin-setup	review.txt	/*review.nmin-setup*
+review.nmin-usage	review.txt	/*review.nmin-usage*

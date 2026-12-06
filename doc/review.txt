@@ -1,0 +1,65 @@
+*review.nmin*			Local review comments for Neovim
+
+Review comments are stored per Git repository and rendered inline in
+Diffview+. Draft threads belong to the current worktree. Committed threads are
+looked up by commit SHA.
+
+Requirements: Neovim 0.12+, Git, POSIX `sh`, `sqlite3` with JSON support, and
+diffview-plus.nvim.
+
+------------------------------------------------------------------------------
+SETUP						*review.nmin-setup*
+
+Put `bin/nmin-review` on PATH. Then install the plugin with `vim.pack`:
+
+>lua
+  vim.pack.add({ "https://github.com/ales-tsurko/review.nmin" })
+  require("review").setup()
+<
+------------------------------------------------------------------------------
+COMMANDS					*review.nmin-commands*
+
+:ReviewComment					*:ReviewComment*
+	Comment on the current line or selected range. Save with `:w`; close
+	with `:q`, or discard with `:q!`.
+
+:ReviewReply					*:ReviewReply*
+	Reply to the comment on the selected code.
+
+:ReviewEdit					*:ReviewEdit*
+	Edit a comment on the selected code.
+
+:ReviewDelete					*:ReviewDelete*
+	Delete a comment and its replies after confirmation.
+
+:ReviewToggleResolve				*:ReviewToggleResolve*
+	Resolve a thread, or reopen a resolved thread.
+
+:ReviewToggleFold				*:ReviewToggleFold*
+	Expand or collapse a resolved or outdated thread.
+
+:ReviewNextUnresolved				*:ReviewNextUnresolved*
+	Jump to the next open thread, across files.
+
+:ReviewPreviousUnresolved			*:ReviewPreviousUnresolved*
+	Jump to the previous open thread, across files.
+
+:ReviewThreads					*:ReviewThreads*
+	Open every comment and reply as one line in the quickfix list. Moving
+	with `j`/`k` previews the comment in Diffview. Enter opens and focuses
+	it. Resolved and outdated threads are folded; stepping into a reply
+	from this list unfolds the thread.
+
+:ReviewRefresh					*:ReviewRefresh*
+	Reload threads and agent replies.
+
+:ReviewToggle					*:ReviewToggle*
+	Show or hide inline comments.
+
+------------------------------------------------------------------------------
+CLI AND SKILL					*review.nmin-cli*
+
+The `bin/nmin-review` executable is the shared interface for Neovim and
+agents. Its commands are documented in `skills/nmin-review/SKILL.md`.
+
+vim:tw=78:ts=8:noet:ft=help:norl:

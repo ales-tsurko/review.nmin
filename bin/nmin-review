@@ -1,0 +1,390 @@
+#!/bin/sh
+set -eu
+
+review_usage() {
+  cat <<'HELP'
+Usage: nmin-review COMMAND
+  list [draft|SHA]
+  add draft|SHA FILE SIDE FIRST LAST   Read a comment from stdin
+  reply THREAD [MESSAGE]               Read a reply from stdin
+  edit MESSAGE                         Read new text from stdin
+  delete MESSAGE                       Delete a message and its replies
+  prune [draft|SHA]                    Delete threads outside the target files
+  resolve THREAD                       Mark a thread resolved
+  reopen THREAD                        Reopen a resolved thread
+  link THREAD SHA                      Move a draft thread to a commit
+
+SIDE is old, new, or index (drafts only).
+Set NMIN_REVIEW_AUTHOR to label your messages.
+HELP
+}
+
+review_fail() {
+  printf 'nmin-review: %s\n' "$*" >&2
+  exit 1
+}
+
+review_sqlite() {
+  sqlite3 -batch -bail -init /dev/null -cmd '.timeout 5000' "$@"
+}
+
+review_check() {
+  command -v sqlite3 >/dev/null 2>&1 || review_fail 'install sqlite3 to use review comments'
+  review_sqlite :memory: "SELECT json('[]');" >/dev/null || review_fail 'sqlite3 needs JSON support'
+}
+
+review_open_worktree() {
+  REVIEW_ROOT=$(git rev-parse --show-toplevel) || review_fail 'open a Git worktree'
+  cd "$REVIEW_ROOT"
+  REVIEW_ROOT=$(pwd -P)
+  REVIEW_DB=$(git rev-parse --path-format=absolute --git-common-dir)/nmin-review.sqlite3
+  REVIEW_DRAFT=draft:$(git rev-parse --absolute-git-dir)
+  REVIEW_AUTHOR=${NMIN_REVIEW_AUTHOR:-$(git config user.name || printf '%s' human)}
+}
+
+# Hex literals keep file paths and message text out of SQL syntax.
+review_hex() {
+  od -An -v -tx1 | tr -d '[:space:]'
+}
+
+review_text() {
+  printf "CAST(X'%s' AS TEXT)" "$(printf %s "$1" | review_hex)"
+}
+
+review_message() {
+  message_hex=$(review_hex)
+  [ -n "$message_hex" ] || review_fail 'enter a message'
+  printf "CAST(X'%s' AS TEXT)" "$message_hex"
+}
+
+review_number() {
+  case "$1" in
+    ''|*[!0-9]*) review_fail 'expected a positive integer' ;;
+  esac
+  [ "$1" -gt 0 ] || review_fail 'expected a positive integer'
+}
+
+review_commit() {
+  git rev-parse --verify --end-of-options "$1^{commit}" || review_fail 'expected a commit'
+}
+
+review_target() {
+  if [ "$1" = draft ]; then
+    printf %s "$REVIEW_DRAFT"
+  else
+    review_commit "$1"
+  fi
+}
+
+review_write() {
+  review_sqlite "$REVIEW_DB" <<SQL
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS threads(
+  id INTEGER PRIMARY KEY,
+  target TEXT NOT NULL,
+  file TEXT NOT NULL,
+  side TEXT NOT NULL,
+  first INTEGER NOT NULL,
+  last INTEGER NOT NULL,
+  snapshot TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY,
+  thread INTEGER NOT NULL REFERENCES threads(id),
+  author TEXT NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resolved_threads(
+  thread INTEGER PRIMARY KEY REFERENCES threads(id)
+);
+CREATE TABLE IF NOT EXISTS reply_parents(
+  message INTEGER PRIMARY KEY REFERENCES messages(id),
+  parent INTEGER NOT NULL REFERENCES messages(id)
+);
+
+$1
+SQL
+}
+
+review_list() {
+  [ "$#" -le 1 ] || review_fail 'usage: list [draft|SHA]'
+  target=$(review_target "${1:-draft}")
+
+  if [ ! -f "$REVIEW_DB" ]; then
+    printf '[]\n'
+    return
+  fi
+
+  # Older databases have no resolution or reply-parent tables.
+  tables=$(review_sqlite "$REVIEW_DB" "SELECT name FROM sqlite_schema WHERE name IN ('resolved_threads', 'reply_parents');")
+  resolved="'false'"
+  case "$tables" in
+    *resolved_threads*) resolved="CASE WHEN id IN (SELECT thread FROM resolved_threads) THEN 'true' ELSE 'false' END" ;;
+  esac
+
+  root_message="(SELECT min(id) FROM messages WHERE thread = threads.id)"
+  parent=$root_message
+  case "$tables" in
+    *reply_parents*) parent="COALESCE((SELECT parent FROM reply_parents WHERE message = ordered.id), $root_message)" ;;
+  esac
+
+  review_sqlite "$REVIEW_DB" <<SQL
+SELECT json_group_array(json_object(
+  'id', id,
+  'file', file,
+  'side', side,
+  'first', first,
+  'last', last,
+  'snapshot', snapshot,
+  'resolved', json($resolved),
+  'messages', json((
+    SELECT json_group_array(json_object(
+      'id', id, 'author', author, 'body', body,
+      'parent', CASE WHEN id <> $root_message THEN $parent END
+    ))
+    FROM (SELECT * FROM messages WHERE thread = threads.id ORDER BY id) AS ordered
+  ))
+))
+FROM (SELECT * FROM threads WHERE target = $(review_text "$target") ORDER BY id) AS threads;
+SQL
+}
+
+review_select_lines() {
+  # Keep a sentinel so command substitution preserves trailing blank lines.
+  awk -v first="$1" -v last="$2" '
+    NR >= first && NR <= last {
+      sub(/\r$/, "")
+      if (NR > first) printf "\n"
+      printf "%s", $0
+    }
+    END {
+      if (NR < last) exit 1
+      printf "."
+    }
+  '
+}
+
+review_read_code() {
+  revision=$1
+  target=$2
+  file=$3
+  side=$4
+
+  case "$side:$revision" in
+    new:draft)
+      directory=$(cd -P -- "$(dirname -- "$file")" && pwd)
+      case "$directory/" in
+        "$REVIEW_ROOT/"*) ;;
+        *) review_fail 'file is outside the worktree' ;;
+      esac
+      [ -f "$file" ] && [ ! -L "$file" ] || review_fail 'expected a regular worktree file'
+      cat < "$file"
+      return
+      ;;
+    index:draft) object=":$file" ;;
+    old:draft) object="HEAD:$file" ;;
+    old:*) object="$target^:$file" ;;
+    new:*) object="$target:$file" ;;
+    *) review_fail 'use side old or new for a commit, or old, new, or index for a draft' ;;
+  esac
+  git cat-file blob "$object"
+}
+
+review_add() {
+  [ "$#" -eq 5 ] || review_fail 'usage: add draft|SHA FILE SIDE FIRST LAST'
+  revision=$1
+  file=$2
+  side=$3
+  first=$4
+  last=$5
+  target=$(review_target "$revision")
+
+  case "/$file/" in
+    *//*|*/../*|*/./*) review_fail 'use a worktree-relative file' ;;
+  esac
+  review_number "$first"
+  review_number "$last"
+  [ "$first" -le "$last" ] || review_fail 'end line precedes start'
+
+  snapshot=$(review_read_code "$revision" "$target" "$file" "$side" | review_select_lines "$first" "$last") ||
+    review_fail 'range is outside the selected version'
+  snapshot=${snapshot%.}
+  if [ -n "${NMIN_REVIEW_EXPECT+x}" ] && [ "$snapshot" != "$NMIN_REVIEW_EXPECT" ]; then
+    review_fail 'the selected code changed on disk'
+  fi
+  body=$(review_message)
+
+  review_write "
+BEGIN IMMEDIATE;
+INSERT INTO threads(target, file, side, first, last, snapshot)
+VALUES(
+  $(review_text "$target"), $(review_text "$file"), $(review_text "$side"),
+  $first, $last, $(review_text "$snapshot")
+);
+INSERT INTO messages(thread, author, body)
+VALUES(last_insert_rowid(), $(review_text "$REVIEW_AUTHOR"), $body);
+COMMIT;"
+}
+
+review_reply() {
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || review_fail 'usage: reply THREAD [MESSAGE]'
+  thread=$1
+  review_number "$thread"
+  parent="(SELECT min(id) FROM messages WHERE thread = $thread)"
+  if [ "$#" -eq 2 ]; then
+    review_number "$2"
+    parent=$2
+  fi
+  body=$(review_message)
+  review_write "
+BEGIN IMMEDIATE;
+INSERT INTO messages(thread, author, body)
+VALUES($thread, $(review_text "$REVIEW_AUTHOR"), $body);
+INSERT INTO reply_parents(message, parent)
+VALUES(last_insert_rowid(), (
+  SELECT id FROM messages WHERE thread = $thread AND id = $parent AND id < last_insert_rowid()
+));
+COMMIT;"
+}
+
+review_edit() {
+  [ "$#" -eq 1 ] || review_fail 'usage: edit MESSAGE'
+  review_number "$1"
+  body=$(review_message)
+  changed=$(review_write "
+UPDATE messages SET body = $body WHERE id = $1;
+SELECT changes();")
+  [ "$changed" = 1 ] || review_fail 'message not found'
+}
+
+review_delete() {
+  [ "$#" -eq 1 ] || review_fail 'usage: delete MESSAGE'
+  review_number "$1"
+
+  thread=$(review_sqlite "$REVIEW_DB" "SELECT thread FROM messages WHERE id = $1;")
+  [ -n "$thread" ] || review_fail 'message not found'
+  root=$(review_sqlite "$REVIEW_DB" "SELECT min(id) FROM messages WHERE thread = $thread;")
+
+  if [ "$1" = "$root" ]; then
+    changed=$(review_write "
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE deleting(id INTEGER PRIMARY KEY);
+INSERT INTO deleting SELECT id FROM messages WHERE thread = $thread;
+DELETE FROM reply_parents WHERE message IN (SELECT id FROM deleting) OR parent IN (SELECT id FROM deleting);
+DELETE FROM messages WHERE id IN (SELECT id FROM deleting);
+SELECT changes();
+DELETE FROM resolved_threads WHERE thread = $thread;
+DELETE FROM threads WHERE id = $thread;
+DROP TABLE deleting;
+COMMIT;")
+  else
+    changed=$(review_write "
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE deleting(id INTEGER PRIMARY KEY);
+INSERT INTO deleting
+WITH RECURSIVE replies(id) AS (
+  SELECT $1
+  UNION ALL
+  SELECT messages.id
+  FROM messages JOIN reply_parents ON reply_parents.message = messages.id
+  JOIN replies ON reply_parents.parent = replies.id
+)
+SELECT id FROM replies;
+DELETE FROM reply_parents WHERE message IN (SELECT id FROM deleting) OR parent IN (SELECT id FROM deleting);
+DELETE FROM messages WHERE id IN (SELECT id FROM deleting);
+SELECT changes();
+DROP TABLE deleting;
+COMMIT;")
+  fi
+
+  [ "$changed" -gt 0 ] || review_fail 'message not found'
+}
+
+review_delete_thread() {
+  review_write "
+BEGIN IMMEDIATE;
+DELETE FROM reply_parents WHERE message IN (SELECT id FROM messages WHERE thread = $1)
+  OR parent IN (SELECT id FROM messages WHERE thread = $1);
+DELETE FROM messages WHERE thread = $1;
+DELETE FROM resolved_threads WHERE thread = $1;
+DELETE FROM threads WHERE id = $1;
+COMMIT;"
+}
+
+review_prune() {
+  [ "$#" -le 1 ] || review_fail 'usage: prune [draft|SHA]'
+  revision=${1:-draft}
+  target=$(review_target "$revision")
+
+  review_sqlite -separator '|' "$REVIEW_DB" \
+    "SELECT id, file, side, first, last FROM threads WHERE target = $(review_text "$target");" |
+    while IFS='|' read -r thread file side first last; do
+      count=$(review_read_code "$revision" "$target" "$file" "$side" 2>/dev/null | awk 'END { print NR }')
+
+      if [ -z "$count" ] || [ "$count" -eq 0 ] || [ "$last" -gt "$count" ]; then
+        review_delete_thread "$thread"
+      fi
+    done
+}
+
+review_resolve() {
+  [ "$#" -eq 1 ] || review_fail 'usage: resolve THREAD'
+  review_number "$1"
+  review_write "INSERT OR IGNORE INTO resolved_threads(thread) VALUES($1);"
+}
+
+review_reopen() {
+  [ "$#" -eq 1 ] || review_fail 'usage: reopen THREAD'
+  review_number "$1"
+  review_write "DELETE FROM resolved_threads WHERE thread = $1;"
+}
+
+review_link() {
+  [ "$#" -eq 2 ] || review_fail 'usage: link THREAD SHA'
+  review_number "$1"
+  commit=$(review_commit "$2")
+  changed=$(review_write "
+UPDATE threads
+SET target = $(review_text "$commit"), side = CASE WHEN side = 'index' THEN 'new' ELSE side END
+WHERE id = $1 AND target = $(review_text "$REVIEW_DRAFT");
+SELECT changes();")
+  [ "$changed" = 1 ] || review_fail 'thread is not in this worktree draft'
+}
+
+# Each command lives in its own function; main only checks dependencies and routes.
+main() {
+  case "${1:-}" in
+    ''|help|-h|--help)
+      review_usage
+      return
+      ;;
+  esac
+
+  review_check
+  if [ "$1" = check ]; then
+    return
+  fi
+
+  operation=$1
+  shift
+  review_open_worktree
+
+  case "$operation" in
+    list) review_list "$@" ;;
+    add) review_add "$@" ;;
+    reply) review_reply "$@" ;;
+    edit) review_edit "$@" ;;
+    delete) review_delete "$@" ;;
+    prune) review_prune "$@" ;;
+    resolve) review_resolve "$@" ;;
+    reopen) review_reopen "$@" ;;
+    link) review_link "$@" ;;
+    *)
+      review_usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
