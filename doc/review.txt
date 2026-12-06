@@ -10,11 +10,20 @@ diffview-plus.nvim.
 ------------------------------------------------------------------------------
 SETUP						*review.nmin-setup*
 
-Put `bin/nmin-review` on PATH. Then install the plugin with `vim.pack`:
+Install the plugin with `vim.pack`:
 
 >lua
   vim.pack.add({ "https://github.com/ales-tsurko/review.nmin" })
   require("review").setup()
+<
+
+Link the CLI on PATH so it follows plugin updates:
+
+>sh
+  mkdir -p ~/.local/bin
+  ln -sf \
+    "$HOME/.local/share/nvim/site/pack/core/opt/review.nmin/bin/nmin-review" \
+    "$HOME/.local/bin/nmin-review"
 <
 ------------------------------------------------------------------------------
 COMMANDS					*review.nmin-commands*

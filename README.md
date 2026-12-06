@@ -21,21 +21,26 @@ Diffview+ and are stored in SQLite next to the repository.
 
 ## Install
 
-Install the CLI into your system's normal bin directory so that it is in
-`PATH`.
-
-For example:
-
-```sh
-install -m 755 bin/nmin-review ~/.local/bin/
-```
-
 Install the plugin with `vim.pack`:
 
 ```lua
 vim.pack.add({ "https://github.com/ales-tsurko/review.nmin" })
 require("review").setup()
 ```
+
+To make the binary follow updates, link the CLI into your system's normal bin
+directory so that it is in `PATH`.
+
+For example:
+
+```sh
+ln -sf \
+  "$HOME/.local/share/nvim/site/pack/core/opt/review.nmin/bin/nmin-review" \
+  "$HOME/.local/bin/nmin-review"
+```
+
+If your Neovim data directory is not the
+default, use the path from `:echo stdpath("data")`.
 
 
 
