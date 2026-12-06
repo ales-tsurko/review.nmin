@@ -44,6 +44,18 @@ ln -sf \
 If your Neovim data directory is not the
 default, use the path from `:echo stdpath("data")`.
 
+To give a coding agent the review skill, install it with:
+
+```sh
+npx skills add ales-tsurko/review.nmin
+```
+
+Remove it with:
+
+```sh
+npx skills remove nmin-review
+```
+
 
 
 
